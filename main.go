@@ -32,6 +32,9 @@ var registryMutex sync.Mutex
 var numWorkers int
 var maxWorkersPerSite int
 
+// A hung server used to stall a worker (and its domain claim) forever.
+var httpClient = &http.Client{Timeout: 30 * time.Second}
+
 func main() {
 	// Load environment variables from .env file
 	err := godotenv.Load()
@@ -43,11 +46,11 @@ func main() {
 	initDir()
 
 	// Initialize database
-	db, err := sql.Open("sqlite3", "./db/indexer.db")
+	// DSN pragmas apply to every pooled connection; a plain db.Exec only hits one of them.
+	db, err := sql.Open("sqlite3", "./db/indexer.db?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL")
 	if err != nil {
 		log.Fatal("Failed to open database:", err)
 	}
-	db.Exec(`PRAGMA journal_mode=WAL`)
 	defer db.Close()
 
 	err = freshStartIfNeeded(db)
@@ -133,8 +136,7 @@ func fetchURL(url string) (*http.Response, *goquery.Document, []byte, error) {
 	req.Header.Set("User-Agent", "GOindexer/1.0")
 
 	// Execute request
-	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -297,9 +299,12 @@ func initDB(db *sql.DB) error {
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 	);
 	
-	CREATE INDEX IF NOT EXISTS inx_status ON urls(status);
-	CREATE INDEX IF NOT EXISTS idx_urls_host_domain ON urls(host_domain);
-	CREATE INDEX IF NOT EXISTS idx_urls_registrable ON urls(domain);
+	-- (host_domain, status) serves the claim EXISTS check and next-URL lookup; rowid order comes free.
+	CREATE INDEX IF NOT EXISTS idx_urls_host_status ON urls(host_domain, status);
+	-- Superseded or never read; each one only slowed down every insert.
+	DROP INDEX IF EXISTS inx_status;
+	DROP INDEX IF EXISTS idx_urls_host_domain;
+	DROP INDEX IF EXISTS idx_urls_registrable;
 
 	CREATE TABLE IF NOT EXISTS domains (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -316,7 +321,9 @@ func initDB(db *sql.DB) error {
 		total_links_out INTEGER DEFAULT 0,
 		total_urls_fetched INTEGER DEFAULT 0
 	);
-	
+
+	CREATE INDEX IF NOT EXISTS idx_domains_site_claim ON domains(registrable_domain, claimed_by);
+
 	CREATE TABLE IF NOT EXISTS domain_top (
 		position INTEGER PRIMARY KEY NOT NULL,
 		domain TEXT NOT NULL,
@@ -503,8 +510,7 @@ func fetchRobotsTXT(host string) (string, error) {
 	req.Header.Set("User-Agent", "GOindexer/1.0")
 
 	// Execute request
-	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -524,41 +530,18 @@ func fetchRobotsTXT(host string) (string, error) {
 
 func getNextURLForDomain(db *sql.DB, host string) (string, error) {
 	var url string
+	// ORDER BY id == insertion order, and is free from the index (created_at forced a sort of every pending row).
 	err := db.QueryRow(`
 		SELECT url
 		FROM urls
 		WHERE host_domain = ? AND status = 'pending'
-		ORDER BY created_at ASC
+		ORDER BY id
 		LIMIT 1
 	`, host).Scan(&url)
 	if err == sql.ErrNoRows {
 		return "", fmt.Errorf("no pending URLs for host %s", host)
 	}
-	return url, nil
-}
-
-func getNextDomainWithPendingURLs(db *sql.DB) (string, int, error) {
-	var domain string
-	var crawlDelay sql.NullInt64
-
-	err := db.QueryRow(`
-		SELECT d.host_domain, d.crawl_delay
-		FROM domains d
-		INNER JOIN urls u ON d.host_domain = u.host_domain
-		WHERE u.status = 'pending'
-		GROUP BY d.host_domain
-		ORDER BY MIN(u.created_at) ASC
-		LIMIT 1
-	`).Scan(&domain, &crawlDelay)
-
-	if err == sql.ErrNoRows {
-		return "", 0, fmt.Errorf("no domains with pending URLs found")
-	}
-	delay := 2
-	if crawlDelay.Valid {
-		delay = int(crawlDelay.Int64)
-	}
-	return domain, delay, err
+	return url, err
 }
 
 func markURLFailed(db *sql.DB, urlStr string, errMsg string) {
@@ -788,12 +771,12 @@ func worker(workerID int, db *sql.DB, wg *sync.WaitGroup) {
 		robotsTXT, err := getDomainRobotsTXT(db, host)
 		if err != nil || robotsTXT == "" {
 			c.Printf("(WORKER_%d) Fetching robots.txt for %s\n", workerID, host)
-			robotsTxt, err := fetchRobotsTXT(host)
+			robotsTXT, err = fetchRobotsTXT(host)
 			if err != nil {
 				log.Printf("(WORKER_%d) Failed to fetch robots.txt for %s: %v", workerID, host, err)
-				robotsTxt = ""
+				robotsTXT = ""
 			}
-			saveDomain(db, host, site, robotsTxt, time.Now())
+			saveDomain(db, host, site, robotsTXT, time.Now())
 		}
 
 		for {
